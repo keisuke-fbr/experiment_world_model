@@ -4,8 +4,42 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import japanize_matplotlib
 import gymnasium as gym
+import torch
 
-from world_model import WorldModel, collect_data, train, simulate
+from world_model import WorldModel, collect_data, train
+
+
+def find_best_action_sequence(env, num_trials=100, num_steps=200, seed=0):
+    """
+    num_trials個のランダムな行動列を試して、最も長く続いたものを返す
+    """
+    best_actions = None
+    best_length = 0
+    best_trajectory = None
+
+    for i in range(num_trials):
+        np.random.seed(seed + i)
+        actions = np.random.randint(0, 2, size=num_steps)
+
+        trajectory = []
+        state, _ = env.reset(seed=seed + i)
+        trajectory.append(state)
+
+        for action in actions:
+            next_state, _, terminated, truncated, _ = env.step(int(action))
+            trajectory.append(next_state)
+            if terminated or truncated:
+                break
+
+        length = len(trajectory) - 1
+        if length > best_length:
+            best_length = length
+            best_actions = actions[:length]
+            best_trajectory = np.array(trajectory)
+            best_seed = seed + i
+
+    print(f"最長の行動列: {best_length} ステップ（{num_trials}試行中）")
+    return best_actions, best_trajectory, best_seed
 
 
 def main():
@@ -29,63 +63,78 @@ def main():
     loss_history = train(model, states, actions, next_states, epochs=100)
 
     # -------------------------------------------------------
-    # Step 3: シミュレーション
+    # Step 3: 最長の行動列を探す
     # -------------------------------------------------------
     print("\n" + "=" * 50)
-    print("Step 3: シミュレーション（世界モデルのみで軌跡を生成）")
+    print("Step 3: 最長の行動列を探索")
     print("=" * 50)
-    initial_state, _ = env.reset(seed=42)
-    trajectory = simulate(model, initial_state, num_steps=200)
-    trajectory = np.array(trajectory)
-    print(f"生成した軌跡のステップ数: {len(trajectory)}")
+    best_actions, real_trajectory, best_seed = find_best_action_sequence(
+        env, num_trials=100, num_steps=200, seed=0
+    )
+    gameover_step = len(real_trajectory) - 1
+    initial_state = real_trajectory[0]
+    print(f"採用した行動列: {gameover_step} ステップ")
 
     # -------------------------------------------------------
-    # Step 4: 可視化
+    # Step 4: 世界モデルで同じ行動列をシミュレーション
     # -------------------------------------------------------
     print("\n" + "=" * 50)
-    print("Step 4: 可視化")
+    print("Step 4: 世界モデルでシミュレーション")
+    print("=" * 50)
+    model.eval()
+    wm_trajectory = [initial_state]
+    state = torch.tensor(initial_state, dtype=torch.float32).unsqueeze(0)
+    with torch.no_grad():
+        for action in best_actions:
+            a = torch.tensor([action], dtype=torch.float32)
+            next_state = model(state, a)
+            wm_trajectory.append(next_state.squeeze(0).numpy())
+            state = next_state
+    wm_trajectory = np.array(wm_trajectory)
+
+    print(f"世界モデルのシミュレーション: {len(wm_trajectory) - 1} ステップ")
+
+    # -------------------------------------------------------
+    # Step 5: 可視化
+    # -------------------------------------------------------
+    print("\n" + "=" * 50)
+    print("Step 5: 可視化")
     print("=" * 50)
 
     labels = ["カートの位置", "カートの速度", "棒の角度", "棒の角速度"]
     fig, axes = plt.subplots(2, 3, figsize=(15, 8))
-    fig.suptitle("世界モデルによるシミュレーション結果", fontsize=14)
+    fig.suptitle(
+        f"世界モデル vs 実環境：同じ行動列でのシミュレーション比較（{gameover_step}ステップ）",
+        fontsize=13
+    )
 
-    # 各状態変数の軌跡
-    for i, (ax, label) in enumerate(zip(axes[0], labels[:3])):
-        ax.plot(trajectory[:, i], label="世界モデル", color="steelblue")
+    steps = np.arange(len(real_trajectory))
+
+    # 各状態変数の比較（4つ）
+    for i, (ax, label) in enumerate(zip(axes.flatten()[:4], labels)):
+        ax.plot(steps, wm_trajectory[:, i], label="世界モデル", color="steelblue", linewidth=2)
+        ax.plot(steps, real_trajectory[:, i], label="実環境", color="tomato", linewidth=2, linestyle="--")
         ax.set_title(label)
         ax.set_xlabel("ステップ")
         ax.legend()
         ax.grid(True, alpha=0.3)
 
-    axes[0][2].plot(trajectory[:, 3], label="世界モデル", color="steelblue")
-    axes[0][2].set_title(labels[3])
-    axes[0][2].set_xlabel("ステップ")
-    axes[0][2].legend()
-    axes[0][2].grid(True, alpha=0.3)
-
-    # 損失の推移
-    axes[1][0].plot(loss_history, color="tomato")
-    axes[1][0].set_title("学習損失の推移")
-    axes[1][0].set_xlabel("エポック")
-    axes[1][0].set_ylabel("MSE Loss")
-    axes[1][0].grid(True, alpha=0.3)
-
-    # 棒の角度の拡大表示
-    axes[1][1].plot(trajectory[:, 2], color="darkorange", label="棒の角度")
-    axes[1][1].axhline(y=0.2095, color="red", linestyle="--", alpha=0.5, label="終了閾値")
-    axes[1][1].axhline(y=-0.2095, color="red", linestyle="--", alpha=0.5)
-    axes[1][1].set_title("棒の角度（詳細）")
-    axes[1][1].set_xlabel("ステップ")
-    axes[1][1].legend()
+    # 学習損失の推移
+    axes[1][1].plot(loss_history, color="tomato")
+    axes[1][1].set_title("学習損失の推移")
+    axes[1][1].set_xlabel("エポック")
+    axes[1][1].set_ylabel("MSE Loss")
     axes[1][1].grid(True, alpha=0.3)
 
-    # カートの位置の拡大表示
-    axes[1][2].plot(trajectory[:, 0], color="seagreen", label="カートの位置")
-    axes[1][2].axhline(y=2.4, color="red", linestyle="--", alpha=0.5, label="終了閾値")
-    axes[1][2].axhline(y=-2.4, color="red", linestyle="--", alpha=0.5)
-    axes[1][2].set_title("カートの位置（詳細）")
+    # 予測誤差の推移
+    error = np.abs(wm_trajectory - real_trajectory)
+    axes[1][2].plot(error[:, 0], label="カートの位置", color="steelblue")
+    axes[1][2].plot(error[:, 1], label="カートの速度", color="tomato")
+    axes[1][2].plot(error[:, 2], label="棒の角度", color="darkorange")
+    axes[1][2].plot(error[:, 3], label="棒の角速度", color="purple")
+    axes[1][2].set_title("予測誤差の推移（絶対値）")
     axes[1][2].set_xlabel("ステップ")
+    axes[1][2].set_ylabel("絶対誤差")
     axes[1][2].legend()
     axes[1][2].grid(True, alpha=0.3)
 
